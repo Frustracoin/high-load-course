@@ -98,12 +98,7 @@ class PaymentExternalSystemAdapterImpl(
         rateLimitWindow + SlidingWindowRateLimiter.POLL_INTERVAL
     }
 
-    // Сколько потоков нужно пулу отправки, по закону Литтла: L = throughput * W, где W - сколько поток держит один вызов.
-    // Вызов к провайдеру блокирующий и обрывается не позже attemptTimeout, а запросов в секунду аккаунт пропускает не больше
-    // throughputPerSec - значит, одновременно идёт не больше throughputPerSec * attemptTimeout вызовов, столько потоков и нужно.
-    // Больше parallelRequests брать бессмысленно: провайдер больше одновременно не примет, лишние потоки ждали бы на семафоре.
-    // Потоки не бесплатны (стек ~1 МБ, ScheduledThreadPoolExecutor создаёт их до corePoolSize по мере задач), поэтому
-    // не берём просто parallelRequests: у acc-18 это 10000, а нужно 110 * 2 с = 220. acc-9: min(50, 100 * 1 с) = 50
+    // Закон Литтла: блокирующий вызов держит поток не дольше attemptTimeout, больше parallelRequests провайдер не примет
     override fun parallelism(): Int =
         minOf(parallelRequests, Math.ceil(throughputPerSec * attemptTimeout.toMillis() / 1000.0).toInt()).coerceAtLeast(1)
 

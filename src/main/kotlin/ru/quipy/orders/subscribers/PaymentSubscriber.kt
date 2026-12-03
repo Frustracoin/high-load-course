@@ -35,7 +35,6 @@ class PaymentSubscriber {
             retryConf = RetryConf(1, RetryFailedStrategy.SKIP_EVENT)
         ) {
             `when`(PaymentProcessedEvent::class) { event ->
-                // ExecutorTask логирует исключение: иначе submit молча сохранил бы его в никем не читаемый Future
                 appExecutor.submit(ExecutorTask("payment result of order ${event.orderId}") {
                     logger.trace(
                         "Payment results. OrderId ${event.orderId}, succeeded: ${event.success}, txId: ${event.transactionId}, reason: ${event.reason}, duration: ${

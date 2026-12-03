@@ -2,12 +2,7 @@ package ru.quipy.common.utils
 
 import org.slf4j.LoggerFactory
 
-/**
- * Задача для пула потоков, которая не теряет исключения.
- *
- * ExecutorService.submit/schedule оборачивают задачу в FutureTask: исключение сохраняется в Future,
- * а если Future никто не читает, оно пропадает молча. Обёртка ловит и логирует его сама.
- */
+// Логирует исключение задачи: submit/schedule иначе молча оставят его в непрочитанном Future
 class ExecutorTask(
     private val name: String,
     private val block: () -> Unit,
