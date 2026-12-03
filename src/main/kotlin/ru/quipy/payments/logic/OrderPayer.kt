@@ -5,6 +5,7 @@ import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.stereotype.Service
+import ru.quipy.common.utils.ExecutorTask
 import ru.quipy.common.utils.NamedThreadFactory
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
@@ -30,6 +31,9 @@ class OrderPayer {
     private val paymentExecutor by lazy {
         ScheduledThreadPoolExecutor(paymentService.parallelism(), NamedThreadFactory("payment-submission-executor")).also { executor ->
             Metrics.gauge("shop_payment_queue_size", executor) { it.queue.size.toDouble() }
+            // Сколько потоков пула сейчас заняты оплатами и сколько их всего: видно, хватает ли потоков (закон Литтла)
+            Metrics.gauge("shop_payment_executor_active_threads", executor) { it.activeCount.toDouble() }
+            Metrics.gauge("shop_payment_executor_pool_size", executor) { it.corePoolSize.toDouble() }
         }
     }
 
@@ -41,22 +45,18 @@ class OrderPayer {
         val sendAt = paymentService.reserveSendSlot(deadline) ?: reject(deadline)
 
         val createdAt = System.currentTimeMillis()
-        paymentExecutor.schedule({
-            // Исключение внутри задачи планировщик молча сохранил бы в никем не читаемый Future, поэтому логируем сами
-            try {
-                val createdEvent = paymentESService.create {
-                    it.create(
-                        paymentId,
-                        orderId,
-                        amount
-                    )
-                }
-                logger.trace("Payment ${createdEvent.paymentId} for order $orderId created.")
-
-                paymentService.submitPaymentRequest(paymentId, amount, createdAt, deadline)
-            } catch (e: Exception) {
-                logger.error("Payment $paymentId for order $orderId failed", e)
+        // Исключение внутри задачи планировщик молча сохранил бы в никем не читаемый Future, поэтому ExecutorTask логирует его сам
+        paymentExecutor.schedule(ExecutorTask("payment $paymentId for order $orderId") {
+            val createdEvent = paymentESService.create {
+                it.create(
+                    paymentId,
+                    orderId,
+                    amount
+                )
             }
+            logger.trace("Payment ${createdEvent.paymentId} for order $orderId created.")
+
+            paymentService.submitPaymentRequest(paymentId, amount, createdAt, deadline)
         }, sendAt - createdAt, TimeUnit.MILLISECONDS)
         acceptedPayments.increment()
         return createdAt

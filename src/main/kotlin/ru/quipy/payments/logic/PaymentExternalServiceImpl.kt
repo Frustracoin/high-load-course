@@ -98,8 +98,14 @@ class PaymentExternalSystemAdapterImpl(
         rateLimitWindow + SlidingWindowRateLimiter.POLL_INTERVAL
     }
 
-    // Пул не должен становиться узким местом: столько потоков, сколько провайдер разрешает запросов одновременно
-    override fun parallelism(): Int = parallelRequests
+    // Сколько потоков нужно пулу отправки, по закону Литтла: L = throughput * W, где W - сколько поток держит один вызов.
+    // Вызов к провайдеру блокирующий и обрывается не позже attemptTimeout, а запросов в секунду аккаунт пропускает не больше
+    // throughputPerSec - значит, одновременно идёт не больше throughputPerSec * attemptTimeout вызовов, столько потоков и нужно.
+    // Больше parallelRequests брать бессмысленно: провайдер больше одновременно не примет, лишние потоки ждали бы на семафоре.
+    // Потоки не бесплатны (стек ~1 МБ, ScheduledThreadPoolExecutor создаёт их до corePoolSize по мере задач), поэтому
+    // не берём просто parallelRequests: у acc-18 это 10000, а нужно 110 * 2 с = 220. acc-9: min(50, 100 * 1 с) = 50
+    override fun parallelism(): Int =
+        minOf(parallelRequests, Math.ceil(throughputPerSec * attemptTimeout.toMillis() / 1000.0).toInt()).coerceAtLeast(1)
 
     // Берём оплату, только если даже самый долгий ответ после забронированного момента успеет к дедлайну
     override fun reserveSendSlot(deadline: Long): Long? =
