@@ -3819,7 +3819,7 @@
             "type": "prometheus",
             "uid": "PBFA97CFB590B2093"
           },
-          "description": "Пул отправки оплат: сколько потоков заняты, сколько их всего (закон Литтла: min(parallelRequests, throughput * attemptTimeout)) и сколько оплат ждут своего момента в очереди",
+          "description": "Пул отправки оплат: сколько потоков заняты, сколько их всего (закон Литтла: min(parallelRequests, throughput * attemptTimeout)) и сколько оплат ждут своего момента в очереди. active = in flight + waiting for slot (+ запись в базу): если in flight упёрся в parallelRequests, а waiting > 0 - лишние потоки ждут окно провайдера; если in flight < parallelRequests при active = pool size - не хватает потоков",
           "fieldConfig": {
             "defaults": {
               "color": {
@@ -3890,9 +3890,31 @@
               "legendFormat": "queue",
               "range": true,
               "refId": "C"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "PBFA97CFB590B2093"
+              },
+              "editorMode": "code",
+              "expr": "sum(shop_provider_in_flight)",
+              "legendFormat": "provider calls in flight",
+              "range": true,
+              "refId": "D"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "PBFA97CFB590B2093"
+              },
+              "editorMode": "code",
+              "expr": "sum(shop_provider_waiting_for_slot)",
+              "legendFormat": "threads waiting for provider slot",
+              "range": true,
+              "refId": "E"
             }
           ],
-          "title": "Payment executor: active threads / pool size / queue",
+          "title": "Payment executor: active threads / pool size / queue / in flight",
           "type": "timeseries"
         }
       ]

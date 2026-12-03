@@ -3,6 +3,7 @@ package ru.quipy.payments.logic
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
 import io.micrometer.core.instrument.Metrics
+import io.micrometer.core.instrument.Tag
 import io.micrometer.core.instrument.Timer
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -53,7 +54,11 @@ class PaymentExternalSystemAdapterImpl(
     private val rateLimiter = SlidingWindowRateLimiter(rateLimitPerSec.toLong(), rateLimitWindow + SlidingWindowRateLimiter.POLL_INTERVAL)
 
     // Не больше parallelRequests запросов одновременно в полёте; fair - чтобы ожидающие шли по FIFO и ранние оплаты не опоздали к дедлайну
-    private val parallelLimiter = Semaphore(parallelRequests, true)
+    private val parallelLimiter = Semaphore(parallelRequests, true).also { limiter ->
+        // Потоки пула внутри вызова: in flight - заняли место в окне провайдера, waiting - ждут его на семафоре
+        Metrics.gauge("shop_provider_in_flight", listOf(Tag.of("account", accountName)), limiter) { (parallelRequests - it.availablePermits()).toDouble() }
+        Metrics.gauge("shop_provider_waiting_for_slot", listOf(Tag.of("account", accountName)), limiter) { it.queueLength.toDouble() }
+    }
 
     private val providerRequests = Metrics.counter("shop_provider_requests", "account", accountName)
 
