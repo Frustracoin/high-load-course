@@ -169,7 +169,7 @@ class PaymentExternalSystemAdapterImpl(
         providerRequests.increment()
         // Замеряем каждый вызов, в том числе оборванный по таймауту
         val startedAt = System.nanoTime()
-        // Асинхронный вызов: поток не ждёт ответ провайдера, ответ обработает пул http-клиента
+        // Асинхронный вызов: поток не ждёт ответ провайдера, ответ обработает responseExecutor
         client.sendAsync(request, HttpResponse.BodyHandlers.ofString()).whenCompleteAsync({ response, error ->
             ExecutorTask("provider response for payment $paymentId") {
                 parallelLimiter.release()
