@@ -5,16 +5,20 @@ import com.fasterxml.jackson.module.kotlin.registerKotlinModule
 import io.micrometer.core.instrument.Metrics
 import io.micrometer.core.instrument.Tag
 import io.micrometer.core.instrument.Timer
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody
 import org.slf4j.LoggerFactory
+import ru.quipy.common.utils.ExecutorTask
+import ru.quipy.common.utils.NamedThreadFactory
 import ru.quipy.common.utils.SlidingWindowRateLimiter
 import ru.quipy.common.utils.SlidingWindowReservations
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
 import java.time.Duration
 import java.util.*
+import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 
@@ -25,12 +29,13 @@ class PaymentExternalSystemAdapterImpl(
     private val paymentESService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>,
     private val paymentProviderHostPort: String,
     private val token: String,
+    // Сколько соединений с базой: потоки, которые пишут оплаты в базу, больше этого числа одновременно не работают
+    private val dbConnections: Int,
 ) : PaymentExternalSystemAdapter {
 
     companion object {
         val logger = LoggerFactory.getLogger(PaymentExternalSystemAdapter::class.java)
 
-        val emptyBody = RequestBody.create(null, ByteArray(0))
         val mapper = ObjectMapper().registerKotlinModule()
     }
 
@@ -40,9 +45,14 @@ class PaymentExternalSystemAdapterImpl(
     private val rateLimitPerSec = properties.rateLimitPerSec
     private val parallelRequests = properties.parallelRequests
 
-    // Повторы делаем сами, с учётом лимитов и дедлайна; встроенный в OkHttp повтор при обрыве соединения
-    // отправил бы тот же запрос ещё раз в обход лимитера (и мог бы списать оплату дважды)
-    private val client = OkHttpClient.Builder().retryOnConnectionFailure(false).build()
+    // Асинхронный http-клиент из JDK: ответов не ждёт ни один поток (неблокирующий ввод-вывод).
+    // HTTP/2 - все вызовы мультиплексируются в несколько TCP-соединений вместо соединения на каждый вызов (у HTTP/1.1 - HOL blocking).
+    // POST при обрыве соединения сам не повторяет - повторы делаем мы, с учётом лимитов и дедлайна
+    private val client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_2).build()
+
+    // Ответы провайдера обрабатываем в своём пуле, а не в общем ForkJoinPool, куда их по умолчанию отдаёт HttpClient:
+    // обработчик пишет результат в базу (блокирующая операция), поэтому потоков столько же, сколько соединений с ней
+    private val responseExecutor = Executors.newFixedThreadPool(dbConnections, NamedThreadFactory("provider-response-$accountName"))
 
     // Лимит провайдера - rateLimitPerSec за секунду, используем его полностью
     private val rateLimitWindow = Duration.ofSeconds(1)
@@ -103,9 +113,9 @@ class PaymentExternalSystemAdapterImpl(
         rateLimitWindow + SlidingWindowRateLimiter.POLL_INTERVAL
     }
 
-    // Закон Литтла: блокирующий вызов держит поток не дольше attemptTimeout, больше parallelRequests провайдер не примет
-    override fun parallelism(): Int =
-        minOf(parallelRequests, Math.ceil(throughputPerSec * attemptTimeout.toMillis() / 1000.0).toInt()).coerceAtLeast(1)
+    // Вызов провайдера асинхронный: поток пула только пишет оплату в базу и отдаёт запрос клиенту, ответа не ждёт.
+    // Блокирует его только база, а больше потоков, чем соединений с ней, одновременно не поработают - лишние ждали бы соединение
+    override fun parallelism(): Int = dbConnections
 
     // Берём оплату, только если даже самый долгий ответ после забронированного момента успеет к дедлайну
     override fun reserveSendSlot(deadline: Long): Long? =
@@ -119,14 +129,10 @@ class PaymentExternalSystemAdapterImpl(
     }
 
     override fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long) {
-        // Ошибки провайдера случайны и не связаны с нагрузкой, поэтому неудачную попытку сразу повторяем, пока не истёк дедлайн.
-        // Повтор идёт через те же rate limiter и семафор, что и первая попытка, - лимиты аккаунта не нарушаются
-        while (!attemptPayment(paymentId, amount, paymentStartedAt, deadline) && now() < deadline) {
-            retries.increment()
-        }
+        attemptPayment(paymentId, amount, paymentStartedAt, deadline)
     }
 
-    private fun attemptPayment(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long): Boolean {
+    private fun attemptPayment(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long) {
         logger.warn("[$accountName] Submitting payment request for payment $paymentId")
 
         val transactionId = UUID.randomUUID()
@@ -139,55 +145,51 @@ class PaymentExternalSystemAdapterImpl(
 
         logger.info("[$accountName] Submit: $paymentId , txId: $transactionId")
 
-        // Слот провайдера держим только на время самого вызова: запись результата в базу идёт уже после
+        // Слот провайдера держим только на время самого вызова: отпускаем в обработчике ответа
         parallelLimiter.acquire()
-        val body = try {
-            rateLimiter.tickBlocking()
+        rateLimiter.tickBlocking()
 
-            // Deadline propagation: после дедлайна ответ уже никому не нужен - ни нам, ни провайдеру.
-            // Если дедлайн уже прошёл, платный вызов не делаем (да и timeout(0) у OkHttp значит "без ограничения")
-            // Таймаут попытки: долгий хвост ответов обрываем на attemptTimeout (подобран по квантилям, см. выше), чтобы зависший вызов не держал
-            // место в окне до самого дедлайна и оставалось время на повтор. Но не дольше, чем осталось до дедлайна
-            val timeout = minOf(attemptTimeout, Duration.ofMillis(deadline - now()))
-            if (timeout <= Duration.ZERO) {
-                ExternalSysResponse(transactionId.toString(), paymentId.toString(), false, "Deadline exceeded before sending.")
-            } else {
-                val request = Request.Builder().run {
-                    url("http://$paymentProviderHostPort/external/process?serviceName=$serviceName&token=$token&accountName=$accountName&transactionId=$transactionId&paymentId=$paymentId&amount=$amount&timeout=$timeout")
-                    post(emptyBody)
-                }.build()
-
-                providerRequests.increment()
-                val call = client.newCall(request).apply { timeout().timeout(timeout.toMillis(), TimeUnit.MILLISECONDS) }
-                // Замеряем каждый вызов, в том числе оборванный по таймауту
-                val startedAt = System.nanoTime()
-                val response = try {
-                    call.execute().use { response ->
-                        val rawBody = response.body?.string()
-                        try {
-                            mapper.readValue(rawBody, ExternalSysResponse::class.java)
-                        } catch (e: Exception) {
-                            ExternalSysResponse(transactionId.toString(), paymentId.toString(), false, "HTTP ${response.code}: $rawBody")
-                        }
-                    }
-                } catch (e: Exception) {
-                    val elapsed = System.nanoTime() - startedAt
-                    failureLatency.record(elapsed, TimeUnit.NANOSECONDS)
-                    // Обрыв по тайм-ауту, разрыв соединения и т.п. - попытка заняла слот и успеха не дала.
-                    throw e
-                }
-                val elapsed = System.nanoTime() - startedAt
-                (if (response.result) successLatency else failureLatency).record(elapsed, TimeUnit.NANOSECONDS)
-                response
-            }
-        } catch (e: Exception) {
-            // Таймаут, обрыв соединения и т.п.
-            logger.error("[$accountName] Payment failed for txId: $transactionId, payment: $paymentId", e)
-            ExternalSysResponse(transactionId.toString(), paymentId.toString(), false, e.message ?: e.javaClass.simpleName)
-        } finally {
+        // Deadline propagation: после дедлайна ответ уже никому не нужен - ни нам, ни провайдеру.
+        // Таймаут попытки: долгий хвост ответов обрываем на attemptTimeout (подобран по квантилям, см. выше), чтобы зависший вызов не держал
+        // место в окне до самого дедлайна и оставалось время на повтор. Но не дольше, чем осталось до дедлайна
+        val timeout = minOf(attemptTimeout, Duration.ofMillis(deadline - now()))
+        if (timeout <= Duration.ZERO) {
             parallelLimiter.release()
+            finishAttempt(paymentId, amount, paymentStartedAt, deadline, transactionId,
+                ExternalSysResponse(transactionId.toString(), paymentId.toString(), false, "Deadline exceeded before sending."))
+            return
         }
 
+        val request = HttpRequest.newBuilder()
+            .uri(URI("http://$paymentProviderHostPort/external/process?serviceName=$serviceName&token=$token&accountName=$accountName&transactionId=$transactionId&paymentId=$paymentId&amount=$amount&timeout=$timeout"))
+            .timeout(timeout)
+            .POST(HttpRequest.BodyPublishers.noBody())
+            .build()
+
+        providerRequests.increment()
+        // Замеряем каждый вызов, в том числе оборванный по таймауту
+        val startedAt = System.nanoTime()
+        // Асинхронный вызов: поток не ждёт ответ провайдера, ответ обработает пул http-клиента
+        client.sendAsync(request, HttpResponse.BodyHandlers.ofString()).whenCompleteAsync({ response, error ->
+            ExecutorTask("provider response for payment $paymentId") {
+                parallelLimiter.release()
+                val elapsed = System.nanoTime() - startedAt
+                val body = if (error != null) {
+                    // Таймаут, обрыв соединения и т.п. - попытка заняла слот и успеха не дала
+                    logger.error("[$accountName] Payment failed for txId: $transactionId, payment: $paymentId", error)
+                    ExternalSysResponse(transactionId.toString(), paymentId.toString(), false, error.message ?: error.javaClass.simpleName)
+                } else try {
+                    mapper.readValue(response.body(), ExternalSysResponse::class.java)
+                } catch (e: Exception) {
+                    ExternalSysResponse(transactionId.toString(), paymentId.toString(), false, "HTTP ${response.statusCode()}: ${response.body()}")
+                }
+                (if (body.result) successLatency else failureLatency).record(elapsed, TimeUnit.NANOSECONDS)
+                finishAttempt(paymentId, amount, paymentStartedAt, deadline, transactionId, body)
+            }.run()
+        }, responseExecutor)
+    }
+
+    private fun finishAttempt(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long, transactionId: UUID, body: ExternalSysResponse) {
         logger.warn("[$accountName] Payment processed for txId: $transactionId, payment: $paymentId, succeeded: ${body.result}, message: ${body.message}")
 
         // Здесь мы обновляем состояние оплаты в зависимости от результата в базе данных оплат.
@@ -195,7 +197,13 @@ class PaymentExternalSystemAdapterImpl(
         paymentESService.update(paymentId) {
             it.logProcessing(body.result, now(), transactionId, reason = body.message)
         }
-        return body.result
+
+        // Ошибки провайдера случайны и не связаны с нагрузкой, поэтому неудачную попытку сразу повторяем, пока не истёк дедлайн.
+        // Повтор идёт через те же rate limiter и семафор, что и первая попытка, - лимиты аккаунта не нарушаются
+        if (!body.result && now() < deadline) {
+            retries.increment()
+            attemptPayment(paymentId, amount, paymentStartedAt, deadline)
+        }
     }
 
     override fun price() = properties.price
