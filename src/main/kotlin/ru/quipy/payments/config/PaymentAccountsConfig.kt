@@ -3,6 +3,7 @@ package ru.quipy.payments.config
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
+import com.zaxxer.hikari.HikariDataSource
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.boot.convert.DurationStyle
@@ -17,6 +18,7 @@ import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.util.*
+import javax.sql.DataSource
 
 
 @Configuration
@@ -41,6 +43,9 @@ class PaymentAccountsConfig {
     // Для свойств аккаунтов, которых нет у провайдера: payment.attempt-timeout.<account>=1300ms
     @Autowired
     lateinit var env: Environment
+
+    @Autowired
+    lateinit var dataSource: DataSource
 
     @Bean
     fun accountAdapters(paymentService: EventSourcingService<UUID, PaymentAggregate, PaymentAggregateState>): List<PaymentExternalSystemAdapter> {
@@ -67,7 +72,8 @@ class PaymentAccountsConfig {
                     it,
                     paymentService,
                     paymentProviderHostPort,
-                    token
+                    token,
+                    dataSource.unwrap(HikariDataSource::class.java).maximumPoolSize
                 )
             }
     }
